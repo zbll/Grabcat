@@ -1,0 +1,23 @@
+# 构建产物
+build/
+build-*/
+cmake-build-*/
+*.o
+*.obj
+*.so
+*.dylib
+*.exe
+
+# Qt / IDE 杂项
+CMakeCache.txt
+CMakeFiles/
+*.user
+*.user.*
+.vscode/
+.idea/
+
+# macOS
+.DS_Store
+
+# 编译命令（如需共享给团队可保留，否则忽略）
+# compile_commands.json
