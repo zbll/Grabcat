@@ -1,0 +1,305 @@
+// ============================================================
+// 主窗口（Qt Quick 界面）
+// 浏览器式地址栏 + 选择器拾取入口 + 内嵌网页
+// 拾取交互：选择器输入框后跟拾取按钮，点选元素后自动回填选择器
+// ============================================================
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import QtWebEngine
+
+ApplicationWindow {
+    id: root
+
+    width: 1100
+    height: 700
+    visible: true
+    title: qsTr("抓喵 Grabcat")
+
+    // ---- 应用状态 ----
+    // 是否处于拾取模式
+    property bool pickerActive: false
+    // 状态栏文本（默认显示最近一次拾取结果）
+    property string pickResultText: qsTr("未拾取元素")
+    // 拾取结果要回填的目标输入框（SelectorField）
+    property Item pickTarget: null
+
+    // 注入到网页的拾取脚本：一次性安装，
+    // 通过 window.__qtPickerActive 控制启用/停用。
+    // 模板字符串便于保持 JS 可读性。
+    readonly property string pickerScript: `(function() {
+        // 已安装过：只需重新激活
+        if (window.__qtPickerInstalled) {
+            window.__qtPickerActive = true;
+            document.documentElement.style.cursor = 'crosshair';
+            return;
+        }
+        window.__qtPickerActive = true;
+        window.__qtPickInfo = '';
+        var _cur = null; // 当前高亮元素
+
+        // 从元素向上生成稳定的 CSS 选择器：
+        // 优先用 id；无 id 则用「标签:nth-child」路径，保证可复用于爬虫提取
+        function buildCssSelector(el) {
+            if (!(el instanceof Element)) { return ''; }
+            var parts = [];
+            while (el && el.nodeType === 1) {
+                var part = el.tagName.toLowerCase();
+                // 命中 id 时优先收敛路径，id 唯一且稳定
+                if (el.id) {
+                    part += '#' + CSS.escape(el.id);
+                    parts.unshift(part);
+                    break;
+                }
+                var parent = el.parentElement;
+                if (parent) {
+                    var siblings = Array.prototype.filter.call(parent.children, function(c) {
+                        return c.tagName === el.tagName;
+                    });
+                    // 同标签存在多个兄弟时才加序号，保持选择器简洁
+                    if (siblings.length > 1) {
+                        var idx = Array.prototype.indexOf.call(parent.children, el) + 1;
+                        part += ':nth-child(' + idx + ')';
+                    }
+                }
+                parts.unshift(part);
+                el = el.parentElement;
+            }
+            return parts.join(' > ');
+        }
+
+        // 悬停高亮：给鼠标下的元素描蓝色外框
+        document.addEventListener('mouseover', function(e) {
+            if (!window.__qtPickerActive) { return; }
+            if (_cur) { _cur.style.outline = ''; _cur.style.outlineOffset = ''; }
+            _cur = e.target;
+            _cur.style.outline = '2px solid #4285f4';
+            _cur.style.outlineOffset = '-2px';
+        }, true);
+
+        // 点击选中：取消高亮、收集元素信息、关闭拾取模式
+        document.addEventListener('click', function(e) {
+            if (!window.__qtPickerActive) { return; }
+            e.preventDefault();
+            e.stopPropagation();
+            if (_cur) { _cur.style.outline = ''; _cur.style.outlineOffset = ''; _cur = null; }
+            var el = e.target;
+            var info = {
+                tag: el.tagName.toLowerCase(),
+                id: el.id || '',
+                klass: (el.className && el.className.toString()) || '',
+                text: (el.textContent || '').trim().slice(0, 60),
+                // 自动生成的选择器，作为爬虫字段定位器
+                selector: buildCssSelector(el)
+            };
+            window.__qtPickInfo = JSON.stringify(info);
+            console.log('picked: ' + window.__qtPickInfo);
+            window.__qtPickerActive = false;
+            document.documentElement.style.cursor = '';
+        }, true);
+
+        // Esc 键取消拾取（不产生结果）
+        document.addEventListener('keydown', function(e) {
+            if (e.key === 'Escape' && window.__qtPickerActive) {
+                window.__qtPickerActive = false;
+                document.documentElement.style.cursor = '';
+            }
+        }, true);
+
+        window.__qtPickerInstalled = true;
+        document.documentElement.style.cursor = 'crosshair';
+    })()`
+
+    // ---- 整体布局：主列（导航 + 选择器 + 进度 + 网页 + 状态）----
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 0
+
+        // ---- 顶部导航栏：后退 / 前进 / 刷新 + 地址输入框 ----
+        RowLayout {
+            id: topBar
+            spacing: 6
+            Layout.fillWidth: true
+            Layout.margins: 6
+
+            // 后退
+            Button {
+                text: "←"
+                enabled: webView.canGoBack
+                onClicked: webView.goBack()
+            }
+            // 前进
+            Button {
+                text: "→"
+                enabled: webView.canGoForward
+                onClicked: webView.goForward()
+            }
+            // 刷新（拾取模式下先退出拾取，避免脚本失效）
+            Button {
+                text: "↻"
+                onClicked: {
+                    root.stopPicker()
+                    webView.reload()
+                }
+            }
+            // 地址/搜索输入框
+            TextField {
+                id: urlInput
+                Layout.fillWidth: true
+                placeholderText: qsTr("输入网址或搜索关键词，回车进入")
+                onAccepted: root.loadOrSearch(text)
+            }
+        }
+
+        // ---- 选择器输入行：拾取元素自动生成 CSS 选择器回填 ----
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.margins: 6
+            spacing: 6
+
+            Label {
+                text: qsTr("选择器")
+                color: "#666666"
+            }
+
+            SelectorField {
+                id: selectorField
+                Layout.fillWidth: true
+                placeholderText: qsTr("CSS 选择器（点击拾取按钮后，在页面上点选元素自动生成）")
+                // 请求拾取：切换/进入拾取模式
+                onPickRequested: root.togglePickFor(selectorField)
+            }
+        }
+
+        // ---- 加载进度条 ----
+        ProgressBar {
+            id: progressBar
+            Layout.fillWidth: true
+            Layout.preferredHeight: 3
+            from: 0
+            to: 100
+            value: webView.loadProgress
+            visible: webView.loading
+        }
+
+        // ---- 网页视图 ----
+        WebEngineView {
+            id: webView
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            url: "https://www.qt.io"
+
+            // 页面跳转后同步地址栏
+            onUrlChanged: urlInput.text = url
+
+            // 调试辅助：把页面内的 console.log 转发到状态栏，便于排查
+            onJavaScriptConsoleMessage: function(level, message, line, source) {
+                root.pickResultText = "[页面] " + message
+            }
+        }
+
+        // ---- 底部状态栏（显示拾取提示/结果）----
+        Label {
+            id: statusBar
+            Layout.fillWidth: true
+            Layout.margins: 8
+            text: root.pickerActive
+                  ? qsTr("拾取模式：鼠标悬停高亮，点击选中元素，Esc 退出")
+                  : (qsTr("已拾取：") + root.pickResultText)
+            elide: Text.ElideRight
+            color: root.pickerActive ? "#4285f4" : "#333333"
+        }
+    }
+
+    // ---- 拾取模式轮询：周期读取页面端拾取结果 ----
+    Timer {
+        id: pickTimer
+        interval: 300
+        repeat: true
+        onTriggered: {
+            if (!root.pickerActive) {
+                stop()
+                return
+            }
+            // 从页面读取拾取结果（若存在），读取后清空
+            webView.runJavaScript("window.__qtPickInfo || ''", function(res) {
+                if (typeof res === 'string' && res.length > 0) {
+                    webView.runJavaScript("window.__qtPickInfo = ''")
+                    root.handlePickResult(res)
+                    // 拾取已完成：退出拾取模式
+                    root.stopPicker()
+                }
+            })
+        }
+    }
+
+    // ---- 切换拾取：已在拾取则退出，否则为指定输入框启动 ----
+    function togglePickFor(targetField) {
+        if (root.pickerActive) {
+            root.stopPicker()
+        } else {
+            root.startPickFor(targetField)
+        }
+    }
+
+    // ---- 为指定输入框启动拾取 ----
+    function startPickFor(targetField) {
+        root.pickTarget = targetField
+        root.pickerActive = true
+        webView.runJavaScript(pickerScript)
+        pickTimer.start()
+    }
+
+    // ---- 停用拾取：通知页面停用并清理状态 ----
+    function stopPicker() {
+        webView.runJavaScript(
+            `(function() {
+                if (window.__qtPickerActive) { window.__qtPickerActive = false; }
+                document.documentElement.style.cursor = '';
+            })()`
+        )
+        pickTimer.stop()
+        root.pickTarget = null
+        root.pickerActive = false
+    }
+
+    // ---- 解析拾取结果：更新状态栏并回填选择器到目标输入框 ----
+    function handlePickResult(jsonText) {
+        let infoText = jsonText
+        try {
+            let info = JSON.parse(jsonText)
+            let cls = info.klass ? " ." + info.klass.split(" ").filter(Boolean).join(".") : ""
+            let idText = info.id ? " #" + info.id : ""
+            let selText = info.selector ? "  [选择器] " + info.selector : ""
+            infoText = info.tag + idText + cls + selText + (info.text ? "  「" + info.text + "」" : "")
+
+            // 关键：把生成的选择器回填到发起拾取的输入框
+            if (root.pickTarget && info.selector) {
+                root.pickTarget.text = info.selector
+            }
+        } catch (e) {
+            // JSON 解析失败时原样展示
+        }
+        root.pickResultText = infoText
+    }
+
+    // ---- 地址栏逻辑：智能区分「网址」与「搜索关键词」 ----
+    function loadOrSearch(rawText) {
+        let trimmed = rawText.trim()
+        if (trimmed.length === 0) {
+            return
+        }
+        // 判断是否像网址：不含空格且包含点号
+        let looksLikeUrl = trimmed.indexOf(' ') < 0 && trimmed.indexOf('.') >= 0
+        if (looksLikeUrl) {
+            // 缺协议前缀时自动补 https://
+            if (trimmed.indexOf('://') < 0) {
+                trimmed = 'https://' + trimmed
+            }
+            webView.url = trimmed
+        } else {
+            // 非网址：作为关键词走必应搜索
+            webView.url = 'https://www.bing.com/search?q=' + encodeURIComponent(trimmed)
+        }
+    }
+}
