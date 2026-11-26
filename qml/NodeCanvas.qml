@@ -4,6 +4,7 @@
 //   - 从左侧卡片栏拖放到画布生成节点（自研幽灵拖拽）
 //   - 节点卡片动态创建（增量管理，增删不影响其他卡片位置）
 //   - 从输出端口拖到输入端口建立连线（贝塞尔曲线）
+//   - 空白拖拽平移、滚轮缩放（世界层容器动画，节点坐标=世界坐标不随视图变）
 //   - 数据：nodes[{id,type,x,y,params}] + edges[{id,from,to}]
 // ============================================================
 import QtQuick
@@ -11,20 +12,51 @@ import QtQuick.Controls
 
 Item {
     id: root
+    clip: true   // 平移/缩放下内容不溢出画布
 
     // ---- 图数据（与外部共享同一数组对象） ----
     property var nodes: []       // 节点数组
     property var edges: []       // 连线数组
-    // 当前选中节点 id
+    // 当前选中节点 / 选中连线 id（互斥）
     property string selectedNodeId: ""
+    property string selectedEdgeId: ""
+    // 鼠标悬停命中的连线 id（用于画布高亮提示可点击区域）
+    property string hoverEdgeId: ""
     // 拖线状态（内部）
     property string tempFromId: ""
+    property string tempTargetId: ""   // 吸附的目标节点
     property real tempX: 0
     property real tempY: 0
     // 节点id → 卡片实例 的映射（仅运行时用，不参与序列化）
     property var cardIndex: ({})
     // 拖线刷新用的强制重绘计数器（数值变化触发 Canvas 重绘）
     property int paintTick: 0
+    // 是否正在拖动卡片（拖动中抑制连线悬停检测，避免移动过程的误高亮/闪烁）
+    property bool isDraggingCard: false
+    // 空格平移模式：按住空格时拖拽画布平移（对齐常见画布软件的交互习惯）
+    property bool spacePressed: false
+
+    focus: true   // 接收按键事件（空格平移开关）
+    Keys.onPressed: function(event) {
+        if (event.key === Qt.Key_Space) {
+            root.spacePressed = true
+            event.accepted = true
+        }
+    }
+    Keys.onReleased: function(event) {
+        if (event.key === Qt.Key_Space) {
+            root.spacePressed = false
+            event.accepted = true
+        }
+    }
+    onActiveFocusChanged: if (!activeFocus) root.spacePressed = false
+
+    // ---- 画布视图变换：平移量 + 缩放倍率（仅显示态，不持久化） ----
+    property real viewPanX: 0
+    property real viewPanY: 0
+    property real viewZoom: 1
+    readonly property real minZoom: 0.25
+    readonly property real maxZoom: 3
 
     // 计数器变化时强制重绘画布
     onPaintTickChanged: lineCanvas.requestPaint()
@@ -40,9 +72,6 @@ Item {
     // 选中变化 → 通知外层刷新参数面板
     onSelectedNodeIdChanged: root.selectedNodeChanged(root.selectedNodeId)
 
-    // 外部整体更新 nodes（如加载项目）→ 完全重建卡片
-    onNodesChanged: Qt.callLater(root.rebuildCards)
-
     // 拖线用的隐性锚点：作为端口 MouseArea 的 drag.target，
     // 保证鼠标拖出卡片后事件仍持续（Qt 拖拽期间 grab 稳定）
     property Item dragAnchor: dragAnchorItem
@@ -55,68 +84,176 @@ Item {
         z: -10
     }
 
+    // 拖动卡片时的连线重绘节流：限制全量重绘频率，避免高频 requestPaint 引起视觉抖动
+    Timer {
+        id: dragRepaintTimer
+        interval: 12
+        repeat: false
+        onTriggered: lineCanvas.requestPaint()
+    }
+
     // ---- 画布背景 ----
     Rectangle {
         anchors.fill: parent
         color: "#f7f7f4"
     }
 
-    // 背景点击 = 取消选中
-    MouseArea {
-        anchors.fill: parent
-        z: -1
-        onPressed: root.selectedNodeId = ""
-    }
+    // ---- 世界层（可平移缩放）：卡片与连线都放在此坐标系内，节点坐标即世界坐标 ----
+    // 视图变换只作用于这个容器，节点/连线的世界坐标不变，持久化与撤销不受影响。
+    Item {
+        id: worldLayer
+        x: root.viewPanX
+        y: root.viewPanY
+        scale: root.viewZoom
+        width: root.width
+        height: root.height
 
-    // ---- 连线层（Canvas 贝塞尔） ----
-    Canvas {
-        id: lineCanvas
-        anchors.fill: parent
-        renderStrategy: Canvas.Cooperative
+        // ---- 连线层（Canvas 贝塞尔） ----
+        Canvas {
+            id: lineCanvas
+            anchors.fill: parent
+            // 用默认的 Threaded 渲染策略（后台线程渲染，避免 GUI 线程同步重绘导致拖动卡顿/闪烁）
 
-        onPaint: {
-            const ctx = getContext("2d")
-            ctx.clearRect(0, 0, width, height)
+            // 连线悬停/点击 + 画布空白拖拽平移 + 滚轮缩放
+            MouseArea {
+                id: lineMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: root.hoverEdgeId
+                            ? Qt.PointingHandCursor
+                            : (root.spacePressed
+                                ? Qt.ClosedHandCursor
+                                : (lineMouse.panActive ? Qt.ClosedHandCursor : Qt.ArrowCursor))
 
-            for (let i = 0; i < root.edges.length; i++) {
-                const e = root.edges[i]
-                const from = root.findNode(e.from)
-                const to = root.findNode(e.to)
-                if (from && to) {
-                    root.drawEdge(ctx, root.portPos(from, "out"), root.portPos(to, "in"), false)
+                // 空白拖拽平移（pan）：按下记录，位移超阈值进入平移
+                property bool panActive: false
+                property real pressWorldX: 0
+                property real pressWorldY: 0
+
+                onPressed: function(mouse) {
+                    // 点击画布空白：让文本输入框失焦，避免编辑态拦截后续拖拽
+                    root.forceActiveFocus()
+                    root.selectedNodeId = ""
+                    pressWorldX = mouse.x
+                    pressWorldY = mouse.y
+                    panActive = false
+                }
+                onPositionChanged: function(mouse) {
+                    // 悬停命中连线高亮（平移或拖动卡片中暂不更新，避免误高亮/闪烁）
+                    if (!panActive && !root.isDraggingCard) {
+                        const hit = root.trySelectEdge(mouse.x, mouse.y)
+                        if (hit !== root.hoverEdgeId) {
+                            root.hoverEdgeId = hit
+                            root.paintTick++
+                        }
+                    }
+                    // 仅按住空格 + 左键时处理画布平移（其余情况避免误动画布）
+                    if (lineMouse.pressed && root.spacePressed) {
+                        // 平移：鼠标世界位移 × 缩放 = 画布像素位移
+                        const dx = mouse.x - pressWorldX
+                        const dy = mouse.y - pressWorldY
+                        if (!panActive) {
+                            if (Math.hypot(dx, dy) < 4) { return }
+                            panActive = true
+                            if (root.hoverEdgeId) {
+                                root.hoverEdgeId = ""
+                                root.paintTick++
+                            }
+                        }
+                        root.viewPanX += dx * root.viewZoom
+                        root.viewPanY += dy * root.viewZoom
+                        pressWorldX = mouse.x
+                        pressWorldY = mouse.y
+                    }
+                }
+                onReleased: function() { panActive = false }
+                onCanceled: function() { panActive = false }
+                onExited: function() {
+                    if (root.isDraggingCard) { return }   // 拖动卡片期间不清除悬停，避免闪烁
+                    if (root.hoverEdgeId) {
+                        root.hoverEdgeId = ""
+                        root.paintTick++
+                    }
+                }
+                onClicked: function(mouse) {
+                    if (panActive) { return }   // 拖拽平移不算点击
+                    const hit = root.trySelectEdge(mouse.x, mouse.y)
+                    if (hit) {
+                        root.selectedEdgeId = hit
+                    } else {
+                        root.selectedEdgeId = ""
+                    }
+                    root.paintTick++   // 强制重绘，刷新连线高亮
+                }
+                // 缩放：需按住 Ctrl（Windows/Linux）或 Cmd（macOS）再滚轮，普通滚轮不缩放
+                onWheel: function(event) {
+                    const ctrlOrCmd = (event.modifiers & Qt.ControlModifier) || (event.modifiers & Qt.MetaModifier)
+                    if (!ctrlOrCmd) { return }
+                    // 锚点取 MouseArea 的实时鼠标位置（不依赖 event.position，兼容不同 Qt 版本）
+                    root.zoomAtWorld(lineMouse.mouseX, lineMouse.mouseY, event.angleDelta.y > 0)
+                    event.accepted = true
                 }
             }
-            if (root.tempFromId) {
-                const fnode = root.findNode(root.tempFromId)
-                if (fnode) {
-                    root.drawEdge(ctx, root.portPos(fnode, "out"), Qt.point(root.tempX, root.tempY), true)
+
+            onPaint: {
+                const ctx = getContext("2d")
+                ctx.clearRect(0, 0, width, height)
+
+                for (let i = 0; i < root.edges.length; i++) {
+                    const e = root.edges[i]
+                    const from = root.findNode(e.from)
+                    const to = root.findNode(e.to)
+                    if (from && to) {
+                        root.drawEdge(ctx, root.portPos(from, "out"), root.portPos(to, "in"),
+                                      false, e.id === root.selectedEdgeId, e.id === root.hoverEdgeId)
+                    }
+                }
+                // 拖线中的虚线
+                if (root.tempFromId) {
+                    const fnode = root.findNode(root.tempFromId)
+                    if (fnode) {
+                        root.drawEdge(ctx, root.portPos(fnode, "out"), Qt.point(root.tempX, root.tempY), true, false)
+                    }
+                }
+                // 吸附指示圆环
+                if (root.tempTargetId) {
+                    const tnode = root.findNode(root.tempTargetId)
+                    if (tnode) {
+                        const tp = root.portPos(tnode, "in")
+                        ctx.beginPath()
+                        ctx.arc(tp.x, tp.y, 10, 0, Math.PI * 2)
+                        ctx.lineWidth = 2
+                        ctx.strokeStyle = "#43a047"
+                        ctx.stroke()
+                    }
                 }
             }
         }
-    }
 
-    // 贝塞尔描边供 Canvas 调用
-    function drawEdge(ctx, p1, p2, dashed) {
-        const ctrlX = Math.abs(p2.x - p1.x) * 0.5
-        ctx.beginPath()
-        ctx.moveTo(p1.x, p1.y)
-        ctx.bezierCurveTo(p1.x + ctrlX, p1.y, p2.x - ctrlX, p2.y, p2.x, p2.y)
-        ctx.lineWidth = dashed ? 2 : 2
-        ctx.strokeStyle = dashed ? "#8aa7e0" : "#b0b0b0"
-        ctx.setLineDash(dashed ? [6, 4] : [])
-        ctx.stroke()
-        ctx.setLineDash([])
-    }
-
-    // ---- 节点承载层（动态创建 NodeCard） ----
-    Item {
-        id: nodeLayer
-        anchors.fill: parent
+        // ---- 节点承载层（动态创建 NodeCard，坐标为世界坐标） ----
+        Item {
+            id: nodeLayer
+            anchors.fill: parent
+        }
     }
 
     Component {
         id: nodeCardComp
         NodeCard { }
+    }
+
+    // ---- 连线描边 ----
+    // hovered 悬停高亮：加宽加半透明描边提示点击区域
+    function drawEdge(ctx, p1, p2, dashed, highlighted, hovered) {
+        const ctrlX = Math.abs(p2.x - p1.x) * 0.5
+        ctx.beginPath()
+        ctx.moveTo(p1.x, p1.y)
+        ctx.bezierCurveTo(p1.x + ctrlX, p1.y, p2.x - ctrlX, p2.y, p2.x, p2.y)
+        ctx.lineWidth = hovered ? 5 : (highlighted ? 3 : 2)
+        ctx.strokeStyle = hovered ? "rgba(66,133,244,0.55)" : (highlighted ? "#4285f4" : (dashed ? "#8aa7e0" : "#b0b0b0"))
+        ctx.setLineDash(dashed ? [6, 4] : [])
+        ctx.stroke()
+        ctx.setLineDash([])
     }
 
     // ============================================
@@ -126,17 +263,29 @@ Item {
     // 为节点创建一张卡片并接好事件
     function createCardFor(node) {
         if (!nodeLayer) { return null }
-        const card = nodeCardComp.createObject(nodeLayer, { node: node, canvasRef: root })
+        // 注意:Component.createObject 的初始属性会把 JS 节点对象拷贝成内部副本，
+        // 导致卡片持有的 node 与 nodes[] 里的原对象不是同一引用，拖动/参数写道副本上保存不进画布数据。
+        // 因此创建时不传 node，创建后显式赋回真实引用并一次性定位（不受 userDragging 干扰）。
+        const card = nodeCardComp.createObject(nodeLayer, { canvasRef: root })
+        card.node = node
+        card.x = node.x
+        card.y = node.y
         card.nodeClicked.connect(function() {
+            // 选中卡片即取消连线选中；必须触发重绘，否则上一根高亮连线残留
+            root.selectedEdgeId = ""
             root.selectedNodeId = node.id
+            root.paintTick++
         })
         card.nodeMoved.connect(function() {
+            root.isDraggingCard = false
             root.graphEdited()
+            dragRepaintTimer.stop()
             lineCanvas.requestPaint()
         })
-        // 移动过程中位置实时变化：强制触发连线重绘（走 paintTick 数值绑定）
+        // 移动过程中位置实时变化：节流刷新连线（不每次移动都全量重绘）
         card.nodePreviewMoved.connect(function() {
-            root.paintTick++
+            root.isDraggingCard = true
+            dragRepaintTimer.restart()
         })
         card.portPressed.connect(function(nodeId, x, y) {
             root.startTempEdge(nodeId, x, y)
@@ -162,12 +311,22 @@ Item {
         }
     }
 
-    // 按当前 nodes 数组全量重建卡片（仅加载/清空时调用）
+    // 按当前 nodes 数组全量重建卡片（仅加载/撤销/清空时调用）
     function rebuildCards() {
         root.destroyAllCards()
         for (let i = 0; i < root.nodes.length; i++) {
             root.createCardFor(root.nodes[i])
         }
+    }
+
+    // 由外层设置整图数据并重建（加载 / 撤销 / 重做时显式调用，不依赖绑定）
+    function setGraphState(nodesArr, edgesArr) {
+        root.nodes = nodesArr ? nodesArr : []
+        root.edges = edgesArr ? edgesArr : []
+        root.selectedNodeId = ""
+        root.selectedEdgeId = ""
+        root.rebuildCards()
+        lineCanvas.requestPaint()
     }
 
     // ---- 布局位置辅助 ----
@@ -182,7 +341,7 @@ Item {
         return null
     }
 
-    // 端口位置（画布坐标）：优先读卡片实例的实时 x/y（拖动中即为最新值）
+    // 端口位置（世界坐标）：优先读卡片实例的实时 x/y（拖动中即为最新值）
     function portPos(node, side) {
         const card = root.cardIndex[node.id]
         const cx = card ? card.x : node.x
@@ -206,13 +365,14 @@ Item {
         return {}
     }
 
-    // 在画布 (x,y) 处新增节点（居中放置，增量创建卡片）
+    // 在画布 (x,y) 处新增节点（参数为画布像素坐标，内部换算成世界坐标；居中放置）
     function addNode(nodeType, x, y) {
+        const w = root.canvasToWorld(x, y)
         const newNode = {
             id: "n" + Date.now() + "_" + Math.floor(Math.random() * 10000),
             type: nodeType,
-            x: Math.max(0, x - root.cardWidth / 2),
-            y: Math.max(0, y - root.cardHeight / 2),
+            x: Math.max(0, w.x - root.cardWidth / 2),
+            y: Math.max(0, w.y - root.cardHeight / 2),
             params: root.defaultParamsFor(nodeType)
         }
         root.nodes.push(newNode)
@@ -221,31 +381,87 @@ Item {
         root.graphEdited()
     }
 
+    // ---- 视图变换 ----
+
+    // 画布像素坐标 与 世界坐标 互转（显式公式，不依赖 mapFromItem 的实现细节）
+    function canvasToWorld(cx, cy) {
+        return Qt.point((cx - root.viewPanX) / root.viewZoom, (cy - root.viewPanY) / root.viewZoom)
+    }
+    function worldToCanvas(wx, wy) {
+        return Qt.point(wx * root.viewZoom + root.viewPanX, wy * root.viewZoom + root.viewPanY)
+    }
+
+    // 以画布像素坐标 (cx,cy) 为锚点缩放（保持该点对应的世界内容在屏幕上不动）
+    function zoomAtCanvas(cx, cy, zoomIn) {
+        const factor = zoomIn ? 1.2 : (1 / 1.2)
+        const oldZ = root.viewZoom
+        let newZ = oldZ * factor
+        newZ = Math.min(root.maxZoom, Math.max(root.minZoom, newZ))
+        if (newZ === oldZ) { return }
+        // 世界点 W 在缩放前后保持屏幕位置不变:cx = W*旧Z + 旧pan
+        const wx = (cx - root.viewPanX) / oldZ
+        const wy = (cy - root.viewPanY) / oldZ
+        root.viewPanX = cx - wx * newZ
+        root.viewPanY = cy - wy * newZ
+        root.viewZoom = newZ
+        root.paintTick++
+    }
+
+    // 以世界坐标 (wx,wy) 为锚点缩放
+    function zoomAtWorld(wx, wy, zoomIn) {
+        const c = root.worldToCanvas(wx, wy)
+        root.zoomAtCanvas(c.x, c.y, zoomIn)
+    }
+
     // ---- 连线拖拽 ----
 
     function startTempEdge(fromId, x, y) {
         if (!fromId) { return }
         root.tempFromId = fromId
+        root.tempTargetId = ""
         root.tempX = x
         root.tempY = y
         lineCanvas.requestPaint()
     }
 
+    // 拖线过程中：靠近输入端口时吸附线头到端口（磁吸效果）。
+    // 吸附半径按缩放换算，保证屏幕上的可吸附范围恒定。
     function updateTemp(x, y) {
-        root.tempX = x
-        root.tempY = y
-        lineCanvas.requestPaint()
-    }
+        let snapId = ""
+        let snapPos = Qt.point(x, y)
+        let bestDist = 99999
+        const snapDist = 40 / root.viewZoom
 
-    function endTempEdge(fromId, x, y) {
-        let target = null
         for (let i = 0; i < root.nodes.length; i++) {
             const n = root.nodes[i]
             if (n.id === root.tempFromId) { continue }
             const inPos = root.portPos(n, "in")
-            if (Math.hypot(x - inPos.x, y - inPos.y) < 40) {
-                target = n
-                break
+            const d = Math.hypot(x - inPos.x, y - inPos.y)
+            if (d < snapDist && d < bestDist) {
+                bestDist = d
+                snapId = n.id
+                snapPos = inPos
+            }
+        }
+        root.tempTargetId = snapId
+        root.tempX = snapPos.x
+        root.tempY = snapPos.y
+        root.paintTick++   // 触发重绘（含吸附圆环）
+    }
+
+    function endTempEdge(fromId, x, y) {
+        // 优先使用吸附目标；无吸附回退为近距检测
+        const snapDist = 40 / root.viewZoom
+        let target = root.tempTargetId ? root.findNode(root.tempTargetId) : null
+        if (!target) {
+            for (let i = 0; i < root.nodes.length; i++) {
+                const n = root.nodes[i]
+                if (n.id === root.tempFromId) { continue }
+                const inPos = root.portPos(n, "in")
+                if (Math.hypot(x - inPos.x, y - inPos.y) < snapDist) {
+                    target = n
+                    break
+                }
             }
         }
         if (target) {
@@ -259,12 +475,79 @@ Item {
             }
         }
         root.tempFromId = ""
+        root.tempTargetId = ""
         root.graphEdited()
         lineCanvas.requestPaint()
     }
 
-    // ---- 删除选中节点（连同其连线） ----
+    // 点击/悬停命中判定：返回命中的连线 id，未命中返回空。
+    // 连线是贝塞尔曲线，用分段采样求点到曲线最近距离，保证弯曲处也能选中。
+    // 命中阈值按缩放换算，保证屏幕上的可点击范围恒定。
+    function trySelectEdge(px, py) {
+        const hitDist = 8 / root.viewZoom
+        for (let i = 0; i < root.edges.length; i++) {
+            const e = root.edges[i]
+            const from = root.findNode(e.from)
+            const to = root.findNode(e.to)
+            if (!from || !to) { continue }
+            const p1 = root.portPos(from, "out")
+            const p2 = root.portPos(to, "in")
+            const ctrlX = Math.abs(p2.x - p1.x) * 0.5
+            const c1 = Qt.point(p1.x + ctrlX, p1.y)
+            const c2 = Qt.point(p2.x - ctrlX, p2.y)
+            if (root.distToBezier(px, py, p1, c1, c2, p2) < hitDist) {
+                return e.id
+            }
+        }
+        return ""
+    }
+
+    // 点到三次贝塞尔曲线最近距离（分段直线逼近）
+    function distToBezier(px, py, p0, c0, c1, p1) {
+        let best = 99999
+        let prev = p0
+        const steps = 24
+        for (let i = 1; i <= steps; i++) {
+            const t = i / steps
+            const mt = 1 - t
+            const x = mt * mt * mt * p0.x + 3 * mt * mt * t * c0.x + 3 * mt * t * t * c1.x + t * t * t * p1.x
+            const y = mt * mt * mt * p0.y + 3 * mt * mt * t * c0.y + 3 * mt * t * t * c1.y + t * t * t * p1.y
+            const d = root.distToSegment(px, py, prev.x, prev.y, x, y)
+            if (d < best) { best = d }
+            prev = Qt.point(x, y)
+        }
+        return best
+    }
+
+    // 点到线段距离
+    function distToSegment(px, py, x1, y1, x2, y2) {
+        const dx = x2 - x1
+        const dy = y2 - y1
+        const len2 = dx * dx + dy * dy
+        if (len2 === 0) { return Math.hypot(px - x1, py - y1) }
+        let t = ((px - x1) * dx + (py - y1) * dy) / len2
+        t = Math.max(0, Math.min(1, t))
+        const cx = x1 + t * dx
+        const cy = y1 + t * dy
+        return Math.hypot(px - cx, py - cy)
+    }
+
+    // ---- 删除选中项（连线优先；否则删选中卡片） ----
     function deleteSelected() {
+        // 删除选中连线
+        if (root.selectedEdgeId) {
+            const eid = root.selectedEdgeId
+            for (let i = root.edges.length - 1; i >= 0; i--) {
+                if (root.edges[i].id === eid) {
+                    root.edges.splice(i, 1)
+                }
+            }
+            root.selectedEdgeId = ""
+            root.graphEdited()
+            lineCanvas.requestPaint()
+            return
+        }
+        // 删除选中节点（连同其连线）
         const id = root.selectedNodeId
         if (!id) { return }
         const idx = root.nodes.findIndex(n => n.id === id)
@@ -280,6 +563,7 @@ Item {
             }
         }
         root.selectedNodeId = ""
+        root.selectedEdgeId = ""
         root.graphEdited()
         lineCanvas.requestPaint()
     }
@@ -290,6 +574,7 @@ Item {
         root.nodes.length = 0
         root.edges.length = 0
         root.selectedNodeId = ""
+        root.selectedEdgeId = ""
         root.graphEdited()
         lineCanvas.requestPaint()
     }

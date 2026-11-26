@@ -31,10 +31,13 @@ Rectangle {
         }
     }
 
+    // 鼠标悬停时的可点击提示（选中时同样是蓝色描边）
+    property bool hovering: false
+
     radius: 8
     color: selected ? "#dce9fd" : "#ffffff"
-    border.color: selected ? "#4285f4" : "#d5d5d5"
-    border.width: selected ? 2 : 1
+    border.color: selected || root.hovering ? "#4285f4" : "#d5d5d5"
+    border.width: selected || root.hovering ? 2 : 1
 
     // ---- 事件 ----
     signal nodeClicked()
@@ -47,6 +50,11 @@ Rectangle {
 
     // 是否正在被用户拖动（仅拖动中才把位置写回 node，避免重建污染数据）
     property bool userDragging: false
+    // 手动拖动用状态：起始世界位置 + 起始鼠标场景坐标（绝对位移，缩放自动折算）
+    property real dragStartX: 0
+    property real dragStartY: 0
+    property real dragSceneStartX: 0
+    property real dragSceneStartY: 0
 
     // 位置变化：拖动中实时同步 node 并请求画布重绘连线
     onXChanged: { if (root.userDragging) { root.syncPosition() } }
@@ -112,21 +120,47 @@ Rectangle {
 
     // ---- 卡片主体：拖动 + 选中 ----
     MouseArea {
+        id: cardMouse
         anchors.fill: parent
-        drag.target: root
+        hoverEnabled: true
+        // 拖动目标改为画布的隐性锚点：只用于拖出卡片后保持事件稳定，
+        // 卡片位置由 onPositionChanged 按缩放倍率换算（放大/缩小下仍精准跟手）
+        drag.target: root.canvasRef ? root.canvasRef.dragAnchor : null
+        drag.threshold: 4
+        // 悬停显示可点击手指；拖动进行中切换为抓手
+        cursorShape: cardMouse.drag.active ? Qt.ClosedHandCursor : Qt.PointingHandCursor
 
-        onPressed: root.nodeClicked()
-        onReleased: {/* 释放时由 drag.onActiveChanged 处理落位 */}
+        onEntered: if (!cardMouse.drag.active) root.hovering = true
+        onExited: if (!cardMouse.drag.active) root.hovering = false
 
-        // 注意：drag.target 拖动时，鼠标相对卡片坐标不变，positionChanged 不触发，
-        // 因此连线跟随改由 onXChanged/onYChanged 驱动（见上方）
+        onPressed: function(mouse) {
+            // 若焦点在参数输入框，先把键盘焦点转回画布，
+            // 避免文本编辑/输入法吞掉本次点击导致拖动不响应
+            if (root.canvasRef) { root.canvasRef.forceActiveFocus() }
+            // 记录按下时的起点（拖动全程以此为基准，保证跟手且无漂移）。
+            // 用 mouse.x/y（相对本卡，必然可用），不用 sceneX（部分 qt 版本不存在）
+            root.dragStartX = root.x
+            root.dragStartY = root.y
+            root.dragSceneStartX = mouse.x
+            root.dragSceneStartY = mouse.y
+            root.nodeClicked()
+        }
+        onPositionChanged: function(mouse) {
+            // 拖动激活后：卡片世界位置 = 起点 + 鼠标相对卡片的位移。
+            // 拖动中卡片位置每帧更新，mouse local 偏移监增量保持单调，拖动精准跟手。
+            if (!root.userDragging || !root.canvasRef) { return }
+            root.x = root.dragStartX + (mouse.x - root.dragSceneStartX)
+            root.y = root.dragStartY + (mouse.y - root.dragSceneStartY)
+        }
+        onReleased: {/* 释放时由 drag.onActiveChanged 处理收尾 */}
 
         drag.onActiveChanged: {
             if (drag.active) {
                 root.userDragging = true
             } else {
                 root.userDragging = false
-                // 拖动结束：确保 node 位置已同步，并触发一次正式保存/撤销点
+                // 拖动结束：恢复悬停判定（拖动中锁定过），并同步 node 位置
+                root.hovering = cardMouse.containsMouse
                 if (root.node) {
                     root.node.x = root.x
                     root.node.y = root.y
@@ -134,16 +168,25 @@ Rectangle {
                 root.nodeMoved()
             }
         }
+
+        // 悬停卡片时滚轮同样缩放（需 Ctrl/Cmd+滚轮，锚点为鼠标所在的世界坐标）
+        onWheel: function(event) {
+            const ctrlOrCmd = (event.modifiers & Qt.ControlModifier) || (event.modifiers & Qt.MetaModifier)
+            if (!ctrlOrCmd || !root.canvasRef) { return }
+            // 锚点取 MouseArea 的实时鼠标位置（不依赖 event.position，兼容不同 Qt 版本）
+            root.canvasRef.zoomAtWorld(root.x + cardMouse.mouseX, root.y + cardMouse.mouseY, event.angleDelta.y > 0)
+            event.accepted = true
+        }
     }
 
-    // 把端口按钮的鼠标局部坐标映射为画布坐标
+    // 把端口按钮的鼠标局部坐标换算为世界坐标（连线/命中检测都在世界坐标系）。
+    // 卡在画布内容坐标系内且无内部缩放，世界坐标 = 卡左上角 + 端口按钮局部坐标。
     function toCanvas(mouse) {
         if (!root.canvasRef) {
             return Qt.point(0, 0)
         }
         // 参考系必须是端口按钮本身（mouse.x/y 相对它），否则会有固定偏移
-        const mapped = root.canvasRef.mapFromItem(outPortArea, mouse.x, mouse.y)
-        return Qt.point(mapped.x, mapped.y)
+        return Qt.point(root.x + outPortArea.x + mouse.x, root.y + outPortArea.y + mouse.y)
     }
 
     // ---- 输出端口按压区：用于拖出连线 ----
