@@ -92,8 +92,17 @@ QString ProjectManager::loadWorkflowJson(int index) const
     const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
     file.close();
 
-    const QJsonArray wf = doc.object().value(QStringLiteral("workflow")).toArray();
-    return QString::fromUtf8(QJsonDocument(wf).toJson(QJsonDocument::Compact));
+    // workflow 字段可能是对象 {nodes,edges}，也可能是旧版数组，兼容二者读取
+    const QJsonValue wfValue = doc.object().value(QStringLiteral("workflow"));
+    QJsonDocument outDoc;
+    if (wfValue.isObject()) {
+        outDoc = QJsonDocument(wfValue.toObject());
+    } else if (wfValue.isArray()) {
+        outDoc = QJsonDocument(wfValue.toArray());
+    } else {
+        outDoc = QJsonDocument(QJsonArray());
+    }
+    return QString::fromUtf8(outDoc.toJson(QJsonDocument::Compact));
 }
 
 // 保存工作流数组到项目配置文件（保留原有 name/path/createdAt 字段）
@@ -113,9 +122,15 @@ bool ProjectManager::saveWorkflowJson(int index, const QString &workflowJson)
     }
     QJsonObject obj = doc.object();
 
-    // 解析传入的工作流 JSON 数组
+    // 解析传入的工作流 JSON（兼容对象 {nodes,edges} 与旧版数组）
     const QJsonDocument wfDoc = QJsonDocument::fromJson(workflowJson.toUtf8());
-    obj.insert(QStringLiteral("workflow"), wfDoc.isArray() ? wfDoc.array() : QJsonArray());
+    if (wfDoc.isObject()) {
+        obj.insert(QStringLiteral("workflow"), wfDoc.object());
+    } else if (wfDoc.isArray()) {
+        obj.insert(QStringLiteral("workflow"), wfDoc.array());
+    } else {
+        obj.insert(QStringLiteral("workflow"), QJsonArray());
+    }
 
     // 写回（缩进便于人读）
     QFile writeFile(filePath);

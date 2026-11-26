@@ -16,16 +16,16 @@ Item {
     property string projectName: ""
     property int projectIndex: -1
 
-    // ---- 工作流图数据（与画布共享同一对象引用） ----
-    property var graph: ({ nodes: [], edges: [] })
-    // 是否正在运行
+    // ---- 是否正在运行 ----
     property bool running: false
+    // 是否有未保存的修改（手动保存模式）
+    property bool dirty: false
 
-    // ---- 撤销/重做历史（每次变更前的图快照） ----
-    property var undoStack: []
-    property var redoStack: []
-    // 最近一次操作完成后的快照，作为下一次撤销的“改前状态”
-    property var lastSnapshot: null
+    // ---- 撤销/重做：状态栈 + 指针 ----
+    property var history: []
+    property int historyIndex: -1
+    // 合并窗口：同一次交互内的多次变更合并为一个历史点
+    property bool historyDirty: false
 
     signal goBack()
 
@@ -45,11 +45,14 @@ Item {
             Layout.margins: 6
             spacing: 6
 
-            // 返回项目列表
+            // 返回项目列表：有未保存修改时先保存，避免丢失
             Button {
                 text: "←"
                 font.pixelSize: 15
-                onClicked: root.goBack()
+                onClicked: {
+                    if (root.dirty) { root.saveWorkflow() }
+                    root.goBack()
+                }
             }
             Label {
                 text: root.projectName
@@ -78,13 +81,20 @@ Item {
             // 撤销 / 重做（画布操作）
             Button {
                 text: qsTr("↩ 撤销")
-                enabled: root.undoStack.length > 0
+                enabled: root.historyIndex > 0
                 onClicked: root.undo()
             }
             Button {
                 text: qsTr("↪ 重做")
-                enabled: root.redoStack.length > 0
+                enabled: root.historyIndex < root.history.length - 1
                 onClicked: root.redo()
+            }
+
+            // 保存（手动）：有未保存修改时高亮提示
+            Button {
+                text: root.dirty ? qsTr("● 保存") : qsTr("保存")
+                highlighted: root.dirty
+                onClicked: root.saveWorkflow()
             }
 
             // 清空画布（仅画布视图显示）
@@ -134,12 +144,10 @@ Item {
                         id: nodeCanvas
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        nodes: root.graph.nodes
-                        edges: root.graph.edges
 
                         onGraphEdited: root.onGraphMutated()
                         onSelectedNodeChanged: function(nodeId) {
-                            propsPanel.node = root.findNodeById(nodeId)
+                            propsPanel.node = nodeCanvas.findNode(nodeId)
                         }
                     }
 
@@ -484,103 +492,127 @@ Item {
     // ============================================
     // 工作流数据读写
     // ============================================
+    // 按 id 查节点：直接问画布，保证与画布数据一致
     function findNodeById(nodeId) {
-        const list = root.graph.nodes
-        if (!list) { return null }
-        for (let i = 0; i < list.length; i++) {
-            if (list[i].id === nodeId) { return list[i] }
-        }
-        return null
+        return nodeCanvas.findNode(nodeId)
     }
 
-    // 加载项目工作流（兼容旧版数组格式）
+    // 加载项目工作流（兼容旧版数组格式），并初始化历史基线
     function loadWorkflow() {
         if (root.projectIndex < 0) { return }
         const raw = projectManager.loadWorkflowJson(root.projectIndex)
-        if (!raw || raw === "[]" || raw.length === 0) {
-            root.graph = { nodes: [], edges: [] }
-            return
+        let nodes = []
+        let edges = []
+
+        if (raw && raw !== "[]" && raw.length > 0) {
+            try {
+                const parsed = JSON.parse(raw)
+                if (Array.isArray(parsed)) {
+                    // 旧版本：workflow 是节点数组 → 转图结构并布置网格
+                    nodes = parsed.map((n, i) => {
+                        const nn = JSON.parse(JSON.stringify(n))
+                        nn.x = 60 + (i % 3) * 200
+                        nn.y = 40 + Math.floor(i / 3) * 90
+                        return nn
+                    })
+                } else {
+                    nodes = parsed.nodes || []
+                    edges = parsed.edges || []
+                }
+            } catch (e) { /* 解析失败按空处理 */ }
         }
-        let parsed = null
-        try {
-            parsed = JSON.parse(raw)
-        } catch (e) {
-            root.graph = { nodes: [], edges: [] }
-            return
-        }
-        if (Array.isArray(parsed)) {
-            // 旧版本：workflow 是节点数组 → 转图结构并布置网格
-            const nodes = parsed.map((n, i) => {
-                const nn = JSON.parse(JSON.stringify(n))
-                nn.x = 60 + (i % 3) * 200
-                nn.y = 40 + Math.floor(i / 3) * 90
-                return nn
-            })
-            root.graph = { nodes: nodes, edges: [] }
-        } else {
-            root.graph = parsed
-            if (!root.graph.nodes) { root.graph.nodes = [] }
-            if (!root.graph.edges) { root.graph.edges = [] }
-        }
-        console.log("[LoadWorkflow] nodes:", root.graph.nodes.length, "| edges:", root.graph.edges.length)
-        // 以加载完成后的状态作为撤销基线
-        root.lastSnapshot = root.snapshotGraph()
+        console.log("[LoadWorkflow] nodes:", nodes.length, "| edges:", edges.length)
+        nodeCanvas.setGraphState(nodes, edges)
+        root.resetHistory()
     }
 
     function saveWorkflow() {
         if (root.projectIndex < 0) { return }
-        // graph 为 {nodes:[], edges:[]}，含类型/位置/参数/连线，整体写入项目配置
-        const ok = projectManager.saveWorkflowJson(root.projectIndex, JSON.stringify(root.graph))
-        console.log("[SaveWorkflow] nodes:", root.graph.nodes.length, "| edges:", root.graph.edges.length, "| saved:", ok)
+        // 数据以 NodeCanvas 为准（nodes/edges 数组引用），整体写入项目配置
+        const data = { nodes: nodeCanvas.nodes, edges: nodeCanvas.edges }
+        const ok = projectManager.saveWorkflowJson(root.projectIndex, JSON.stringify(data))
+        root.dirty = false
+        console.log("[SaveWorkflow] nodes:", data.nodes.length, "| edges:", data.edges.length, "| saved:", ok)
     }
 
     // ============================================
-    // 撤销 / 重做
+    // 撤销 / 重做（状态栈 + 合并窗口）
     // ============================================
 
-    // 当前图的深拷贝快照（纯数据）
+    // 当前图深拷贝快照（数据以 NodeCanvas 为准）
     function snapshotGraph() {
-        return JSON.parse(JSON.stringify(root.graph))
+        return JSON.parse(JSON.stringify({ nodes: nodeCanvas.nodes, edges: nodeCanvas.edges }))
     }
 
-    // 任意图/参数变更后调用：把“改前状态”压入撤销栈，再保存
+    // 历史重置为当前状态（加载项目时调用）
+    function resetHistory() {
+        root.history = [ root.snapshotGraph() ]
+        root.historyIndex = 0
+        root.historyDirty = false
+        root.dirty = false
+        historyMergeTimer.stop()
+    }
+
+    // 任意图/参数变更后调用：仅标记未保存 + 启动历史合并窗口（不再实时写盘）
     function onGraphMutated() {
-        if (root.lastSnapshot) {
-            root.undoStack.push(root.lastSnapshot)
-            // 限制历史深长度，防止内存膨胀
-            if (root.undoStack.length > 50) {
-                root.undoStack.shift()
-            }
-            // 新操作打断重做链
-            root.redoStack = []
+        root.dirty = true
+        if (!root.historyDirty) {
+            root.historyDirty = true
+            historyMergeTimer.restart()
         }
-        root.lastSnapshot = root.snapshotGraph()
-        root.saveWorkflow()
+    }
+
+    // 合并窗口到点：把当前状态压成一条历史记录（同一次交互合并为一步）
+    function commitHistory() {
+        if (!root.historyDirty) { return }
+        root.historyDirty = false
+        const snap = root.snapshotGraph()
+        const lastJson = root.history.length > 0
+            ? JSON.stringify(root.history[root.history.length - 1])
+            : ""
+        // 内容没变化则不新增，避免空操作入栈
+        if (JSON.stringify(snap) === lastJson) { return }
+        // 丢弃重做分支，再追加新状态
+        root.history = root.history.slice(0, root.historyIndex + 1)
+        root.history.push(snap)
+        root.historyIndex = root.history.length - 1
+        // 限制栈深，防止内存膨胀
+        if (root.history.length > 60) {
+            root.history.shift()
+            root.historyIndex = root.history.length - 1
+        }
     }
 
     function undo() {
-        if (root.undoStack.length === 0) { return }
-        root.redoStack.push(root.snapshotGraph())
-        root.applyGraph(root.undoStack.pop())
+        // 先收口当前未提交的变更
+        root.commitHistory()
+        if (root.historyIndex <= 0) { return }
+        root.historyIndex--
+        root.applyGraph(root.history[root.historyIndex])
     }
 
     function redo() {
-        if (root.redoStack.length === 0) { return }
-        root.undoStack.push(root.snapshotGraph())
-        root.applyGraph(root.redoStack.pop())
+        root.commitHistory()
+        if (root.historyIndex >= root.history.length - 1) { return }
+        root.historyIndex++
+        root.applyGraph(root.history[root.historyIndex])
     }
 
-    // 应用历史快照：重建画布节点、清理选中、更新快照并保存
+    // 应用历史快照：显式重建画布并标记未保存（撤销/重做不自动写盘）
     function applyGraph(state) {
-        root.graph = state
-        if (nodeCanvas.selectedNodeId) {
-            nodeCanvas.selectedNodeId = ""
-        }
-        root.lastSnapshot = root.snapshotGraph()
-        root.saveWorkflow()
+        nodeCanvas.setGraphState(state ? state.nodes : [], state ? state.edges : [])
+        root.dirty = true
     }
 
-    // 快捷键：Cmd/Ctrl+Z 撤销；Cmd/Ctrl+Shift+Z 重做
+    // 合并窗口定时器：同一次交互内的多次变更合并为一个历史点
+    Timer {
+        id: historyMergeTimer
+        interval: 250
+        repeat: false
+        onTriggered: root.commitHistory()
+    }
+
+    // 快捷键：Cmd/Ctrl+Z 撤销；Cmd/Ctrl+Shift+Z 重做；Cmd/Ctrl+S 保存
     Shortcut {
         sequence: StandardKey.Undo
         onActivated: root.undo()
@@ -588,6 +620,22 @@ Item {
     Shortcut {
         sequence: StandardKey.Redo
         onActivated: root.redo()
+    }
+    Shortcut {
+        sequence: StandardKey.Save
+        onActivated: root.saveWorkflow()
+    }
+
+    // 删除键：仅在画布视图生效（Delete / Backspace 删除选中的卡片或连线）
+    Shortcut {
+        sequence: StandardKey.Delete
+        enabled: contentStack.currentIndex === 0
+        onActivated: nodeCanvas.deleteSelected()
+    }
+    Shortcut {
+        sequence: "Backspace"
+        enabled: contentStack.currentIndex === 0
+        onActivated: nodeCanvas.deleteSelected()
     }
 
     // ---- 正在拖拽的卡片类型（画布幽灵卡用） ----
