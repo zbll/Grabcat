@@ -26,14 +26,24 @@ Item {
         return root.node && root.node.type === t
     }
 
+    // 是否正在同步表单（程序赋值时抑制编辑写回，避免切换选中触发保存/卡顿）
+    property bool syncing: false
+
     // 节点切换时刷新表单
     onNodeChanged: {
-        if (!root.node) { return }
-        startText.text = root.node.params.urls || ""
-        waitSel.text = root.node.params.selector || ""
-        waitTimeout.value = root.node.params.timeoutMs || 8000
-        nextSel.text = root.node.params.nextSelector || ""
-        maxPages.value = root.node.params.maxPages || 3
+        root.syncing = true
+        if (root.node) {
+            startText.text = root.node.params.urls || ""
+            waitSel.text = root.node.params.selector || ""
+            waitTimeout.value = root.node.params.timeoutMs || 8000
+            nextSel.text = root.node.params.nextSelector || ""
+            maxPages.value = root.node.params.maxPages || 3
+        } else {
+            startText.text = ""
+            waitSel.text = ""
+            nextSel.text = ""
+        }
+        root.syncing = false
     }
 
     Rectangle {
@@ -65,8 +75,12 @@ Item {
                     Layout.fillWidth: true
                     Layout.preferredHeight: 90
                     placeholderText: qsTr("例如：\nhttps://example.com/list")
-                    onTextChanged: {
-                        if (root.node) { root.node.params.urls = text; root.propertyEdited() }
+                    // 仅用户编辑时写回（程序赋值不触发 onTextEdited）
+                    onTextEdited: {
+                        if (!root.syncing && root.node) {
+                            root.node.params.urls = text
+                            root.propertyEdited()
+                        }
                     }
                 }
             }
