@@ -150,11 +150,10 @@ Rectangle {
             }
         }
 
-        // 悬停卡片时滚轮同样缩放（需 Ctrl/Cmd+滚轮，锚点为鼠标所在的世界坐标）
+        // 悬停卡片时滚轮同样缩放（需 Ctrl/Cmd+滚轮，锚点为鼠标所在世界坐标，实测中心精确保持）
         onWheel: function(event) {
             const ctrlOrCmd = (event.modifiers & Qt.ControlModifier) || (event.modifiers & Qt.MetaModifier)
             if (!ctrlOrCmd || !root.canvasRef) { return }
-            // 锚点取 MouseArea 的实时鼠标位置（不依赖 event.position，兼容不同 Qt 版本）
             root.canvasRef.zoomAtWorld(root.x + cardMouse.mouseX, root.y + cardMouse.mouseY, event.angleDelta.y > 0)
             event.accepted = true
         }
