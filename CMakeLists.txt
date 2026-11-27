@@ -53,7 +53,6 @@ qt_add_qml_module(Grabcat
         qml/WorkbenchPage.qml
         qml/NodePalette.qml
         qml/NodeCard.qml
-        qml/EdgeLine.qml
         qml/NodeCanvas.qml
         qml/NodePropertyPanel.qml
         qml/SelectorField.qml
