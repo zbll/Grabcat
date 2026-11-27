@@ -50,11 +50,6 @@ Rectangle {
 
     // 是否正在被用户拖动（仅拖动中才把位置写回 node，避免重建污染数据）
     property bool userDragging: false
-    // 手动拖动用状态：起始世界位置 + 起始鼠标场景坐标（绝对位移，缩放自动折算）
-    property real dragStartX: 0
-    property real dragStartY: 0
-    property real dragSceneStartX: 0
-    property real dragSceneStartY: 0
 
     // 位置变化：拖动中实时同步 node 并请求画布重绘连线
     onXChanged: { if (root.userDragging) { root.syncPosition() } }
@@ -123,9 +118,8 @@ Rectangle {
         id: cardMouse
         anchors.fill: parent
         hoverEnabled: true
-        // 拖动目标改为画布的隐性锚点：只用于拖出卡片后保持事件稳定，
-        // 卡片位置由 onPositionChanged 按缩放倍率换算（放大/缩小下仍精准跟手）
-        drag.target: root.canvasRef ? root.canvasRef.dragAnchor : null
+        // 使用 Qt 原生拖动：由引擎自己移动卡片，杜绝手写坐标换算的环境/反馈环问题
+        drag.target: root
         drag.threshold: 4
         // 悬停显示可点击手指；拖动进行中切换为抓手
         cursorShape: cardMouse.drag.active ? Qt.ClosedHandCursor : Qt.PointingHandCursor
@@ -137,20 +131,7 @@ Rectangle {
             // 若焦点在参数输入框，先把键盘焦点转回画布，
             // 避免文本编辑/输入法吞掉本次点击导致拖动不响应
             if (root.canvasRef) { root.canvasRef.forceActiveFocus() }
-            // 记录按下时的起点（拖动全程以此为基准，保证跟手且无漂移）。
-            // 用 mouse.x/y（相对本卡，必然可用），不用 sceneX（部分 qt 版本不存在）
-            root.dragStartX = root.x
-            root.dragStartY = root.y
-            root.dragSceneStartX = mouse.x
-            root.dragSceneStartY = mouse.y
             root.nodeClicked()
-        }
-        onPositionChanged: function(mouse) {
-            // 拖动激活后：卡片世界位置 = 起点 + 鼠标相对卡片的位移。
-            // 拖动中卡片位置每帧更新，mouse local 偏移监增量保持单调，拖动精准跟手。
-            if (!root.userDragging || !root.canvasRef) { return }
-            root.x = root.dragStartX + (mouse.x - root.dragSceneStartX)
-            root.y = root.dragStartY + (mouse.y - root.dragSceneStartY)
         }
         onReleased: {/* 释放时由 drag.onActiveChanged 处理收尾 */}
 

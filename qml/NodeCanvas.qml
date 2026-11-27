@@ -84,11 +84,21 @@ Item {
         z: -10
     }
 
-    // 拖动卡片时的连线重绘节流：限制全量重绘频率，避免高频 requestPaint 引起视觉抖动
+    // 画布平移用的隐形锚点：位于 canvas 层（不随 worldLayer 移动），
+    // 由 Qt 原生 drag 驱动，位移为场景绝对位移，避免鼠标坐标受平移自身的反馈引起振荡
+    Item {
+        id: panAnchorItem
+        width: 1
+        height: 1
+        opacity: 0
+        z: -5
+    }
+
+    // 拖动卡片时的连线重绘节流：拖动期间每 12ms 重绘一次（限频但不推迟），松手停止
     Timer {
         id: dragRepaintTimer
         interval: 12
-        repeat: false
+        repeat: true
         onTriggered: lineCanvas.requestPaint()
     }
 
@@ -125,17 +135,28 @@ Item {
                                 ? Qt.ClosedHandCursor
                                 : (lineMouse.panActive ? Qt.ClosedHandCursor : Qt.ArrowCursor))
 
-                // 空白拖拽平移（pan）：按下记录，位移超阈值进入平移
+                // 空白拖拽平移（pan）：按下记录锚点与视口起点，拖动超额由原生 drag 驱动锚点。
+                // 锚点在 worldLayer 之外，位移是场景绝对位移，不受平移自身反馈（数值振荡→闪烁）。
                 property bool panActive: false
-                property real pressWorldX: 0
-                property real pressWorldY: 0
+                property real panAnchorStartX: 0
+                property real panAnchorStartY: 0
+                property real panStartX: 0
+                property real panStartY: 0
+
+                drag.target: panAnchorItem
+                drag.threshold: 4
+                drag.onActiveChanged: function() {
+                    if (!drag.active) { panActive = false }
+                }
 
                 onPressed: function(mouse) {
                     // 点击画布空白：让文本输入框失焦，避免编辑态拦截后续拖拽
                     root.forceActiveFocus()
                     root.selectedNodeId = ""
-                    pressWorldX = mouse.x
-                    pressWorldY = mouse.y
+                    panAnchorStartX = panAnchorItem.x
+                    panAnchorStartY = panAnchorItem.y
+                    panStartX = root.viewPanX
+                    panStartY = root.viewPanY
                     panActive = false
                 }
                 onPositionChanged: function(mouse) {
@@ -147,23 +168,17 @@ Item {
                             root.paintTick++
                         }
                     }
-                    // 仅按住空格 + 左键时处理画布平移（其余情况避免误动画布）
-                    if (lineMouse.pressed && root.spacePressed) {
-                        // 平移：鼠标世界位移 × 缩放 = 画布像素位移
-                        const dx = mouse.x - pressWorldX
-                        const dy = mouse.y - pressWorldY
+                    // 按住空格 + 原生拖动激活 → 平移。位移取自场景层锚点（绝对，无反馈）
+                    if (lineMouse.drag.active && root.spacePressed) {
                         if (!panActive) {
-                            if (Math.hypot(dx, dy) < 4) { return }
                             panActive = true
                             if (root.hoverEdgeId) {
                                 root.hoverEdgeId = ""
                                 root.paintTick++
                             }
                         }
-                        root.viewPanX += dx * root.viewZoom
-                        root.viewPanY += dy * root.viewZoom
-                        pressWorldX = mouse.x
-                        pressWorldY = mouse.y
+                        root.viewPanX = panStartX + (panAnchorItem.x - panAnchorStartX)
+                        root.viewPanY = panStartY + (panAnchorItem.y - panAnchorStartY)
                     }
                 }
                 onReleased: function() { panActive = false }
@@ -280,12 +295,12 @@ Item {
             root.isDraggingCard = false
             root.graphEdited()
             dragRepaintTimer.stop()
-            lineCanvas.requestPaint()
+            lineCanvas.requestPaint()   // 松手补一次最终重绘
         })
-        // 移动过程中位置实时变化：节流刷新连线（不每次移动都全量重绘）
+        // 移动过程中位置实时变化：启动周期重绘让连线实时跟随（不重启延后）
         card.nodePreviewMoved.connect(function() {
             root.isDraggingCard = true
-            dragRepaintTimer.restart()
+            if (!dragRepaintTimer.running) { dragRepaintTimer.start() }
         })
         card.portPressed.connect(function(nodeId, x, y) {
             root.startTempEdge(nodeId, x, y)
@@ -319,10 +334,11 @@ Item {
         }
     }
 
-    // 由外层设置整图数据并重建（加载 / 撤销 / 重做时显式调用，不依赖绑定）
+    // 由外层设置整图数据并重建（加载 / 撤销 / 重做时显式调用，不依赖绑定）。
+    // 深拷贝入参：画布始终持有独立副本，避免后续编辑污染传入的历史快照/加载源。
     function setGraphState(nodesArr, edgesArr) {
-        root.nodes = nodesArr ? nodesArr : []
-        root.edges = edgesArr ? edgesArr : []
+        root.nodes = nodesArr ? JSON.parse(JSON.stringify(nodesArr)) : []
+        root.edges = edgesArr ? JSON.parse(JSON.stringify(edgesArr)) : []
         root.selectedNodeId = ""
         root.selectedEdgeId = ""
         root.rebuildCards()
